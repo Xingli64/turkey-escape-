@@ -1,6 +1,6 @@
-<!-- MAKE.FUN BADGES: add the three badge images here once the GitHub repo
-     name is decided (bounty badge, rank badge, reward badge, each linking to
-     https://make.fun/bounty/turkey-run-game-01). -->
+[![make.fun bounty](https://make.fun/badge/turkey-run-game-01.svg)](https://make.fun/bounty/turkey-run-game-01)
+[![entry rank](https://make.fun/badge/turkey-run-game-01/Xingli64/turkey-escape-/rank.svg)](https://make.fun/bounty/turkey-run-game-01)
+[![entry reward](https://make.fun/badge/turkey-run-game-01/Xingli64/turkey-escape-/reward.svg)](https://make.fun/bounty/turkey-run-game-01)
 
 # Gobble Run — The Great Turkey Escape
 
