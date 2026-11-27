@@ -1,0 +1,959 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gobble Run — The Great Turkey Escape</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #1d130b; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; font-family: Georgia, 'Times New Roman', serif; }
+  #wrap { position: relative; width: min(100vw, 177.78vh); }
+  canvas { display: block; width: 100%; height: auto; background: #f7c873; border-radius: 6px; box-shadow: 0 12px 48px rgba(0,0,0,.55); }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* =====================================================================
+   GOBBLE RUN — The Great Turkey Escape
+   A side-scrolling escape runner. It is Thanksgiving eve on the farm and
+   Gus the turkey has no intention of being dinner. Run 1,500 metres from
+   the barnyard, through the cornfield and past the farmhouse kitchen to
+   the Freedom Forest — while the farmer gains on you from behind.
+   Jump and double-jump the fences, hay bales, dogs and ovens; duck under
+   the swinging carving knives; grab corn to keep your strength (and your
+   lead) up. Three hits, or one grab, and it is gravy time.
+   One self-contained file: vanilla JS + Canvas 2D, WebAudio bleeps, no
+   assets, no network. Controls: SPACE / W / UP / click = jump (twice for
+   a double jump), DOWN / S = duck & fast-fall, P pause, M mute, ENTER or
+   click buttons to start and restart.
+   ===================================================================== */
+
+// ---------- constants ----------
+var W = 1280, H = 720;
+var GROUND_Y = 612;               // top of the dirt track
+var GOAL_M = 1500;                // metres to the Freedom Forest
+var PX_PER_M = 26;                // pixels per metre
+var GRAVITY = 2500;
+var JUMP_VEL = -1010;
+var DOUBLE_JUMP_VEL = -920;
+
+// ---------- tiny helpers ----------
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function rectsHit(a, b) { return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y; }
+
+// Deterministic RNG when ?seed= is present (used for staged screenshots);
+// plain Math.random otherwise.
+var rngState = null;
+function rng() {
+  if (rngState === null) return Math.random();
+  rngState |= 0; rngState = (rngState + 0x6D2B79F5) | 0;
+  var t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function rand(a, b) { return a + rng() * (b - a); }
+function pick(arr) { return arr[Math.floor(rng() * arr.length) % arr.length]; }
+
+// ---------- canvas ----------
+var canvas = document.getElementById('game');
+var ctx = canvas.getContext('2d');
+
+// ---------- audio (WebAudio bleeps, mutable) ----------
+var audioCtx = null, muted = false;
+function ensureAudio() {
+  if (audioCtx) { if (audioCtx.resume) audioCtx.resume(); return; }
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) audioCtx = new AC();
+  } catch (e) { audioCtx = null; }
+}
+function beep(freq, dur, type, vol, slideTo) {
+  if (!audioCtx || muted) return;
+  try {
+    var t = audioCtx.currentTime;
+    var osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+    osc.type = type || 'square';
+    osc.frequency.setValueAtTime(freq, t);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    gain.gain.setValueAtTime(vol || 0.08, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(t); osc.stop(t + dur);
+  } catch (e) { /* audio is decoration only */ }
+}
+function sndJump() { beep(300, 0.14, 'square', 0.06, 620); }
+function sndDouble() { beep(420, 0.14, 'square', 0.06, 840); }
+function sndCorn() { beep(880, 0.09, 'sine', 0.09); setTimeout(function () { beep(1320, 0.12, 'sine', 0.08); }, 55); }
+function sndHit() { beep(160, 0.25, 'sawtooth', 0.12, 60); }
+function sndStumble() { beep(220, 0.12, 'triangle', 0.08, 140); }
+function sndCaught() { beep(392, 0.22, 'square', 0.09); setTimeout(function () { beep(330, 0.22, 'square', 0.09); }, 180); setTimeout(function () { beep(262, 0.5, 'square', 0.1); }, 360); }
+function sndFree() { var n = [523, 659, 784, 1047]; for (var i = 0; i < n.length; i++) (function (f, d) { setTimeout(function () { beep(f, 0.22, 'triangle', 0.1); }, d); })(n[i], i * 130); }
+
+// ---------- persistent best ----------
+var store = {
+  get: function (k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } },
+  set: function (k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* private mode */ } }
+};
+var bestScore = parseInt(store.get('gobbleRunBest') || '0', 10) || 0;
+var bestDist = parseInt(store.get('gobbleRunBestDist') || '0', 10) || 0;
+
+// ---------- zones ----------
+// The run crosses three stages that grow harder from farmyard to kitchen.
+var ZONES = [
+  { until: 500,  name: 'THE BARNYARD',    sky: '#f7c873', skyTop: '#f49e4c', hill: '#d98e4a', far: '#e8a862' },
+  { until: 1000, name: 'THE CORNFIELD',   sky: '#f9dc7a', skyTop: '#f2b950', hill: '#cfa14a', far: '#e3bc5e' },
+  { until: 1500, name: 'THE KITCHEN YARD', sky: '#f0915c', skyTop: '#d95f43', hill: '#a8542f', far: '#c46a3d' }
+];
+function zoneAt(m) { for (var i = 0; i < ZONES.length; i++) if (m < ZONES[i].until) return ZONES[i]; return ZONES[2]; }
+function zoneIndex(m) { return m < 500 ? 0 : (m < 1000 ? 1 : 2); }
+
+// ---------- game state ----------
+var state = 'title';            // title | playing | paused | caught | escaped
+var score = 0, cornCount = 0, distanceM = 0, runTime = 0;
+var hearts = 3, invincibleT = 0, flashT = 0;
+var farmerGap = 300;            // px between the farmer's hands and the turkey
+var worldX = 0;                 // total pixels scrolled
+var speedPx = 0;                // current scroll speed, px/s
+var obstacles = [], corns = [], particles = [], floaters = [];
+var spawnIn = 0;                // px until the next obstacle spawn
+var shakeT = 0, zoneBannerT = 0, lastZone = -1;
+var buttons = [];               // clickable {x,y,w,h,action} in canvas coords
+
+var turkey = {
+  x: 196, w: 66, h: 56,
+  y: GROUND_Y - 56, vy: 0,
+  jumps: 0, ducking: false, runPhase: 0, flapT: 0,
+  onGround: function () { return this.y >= GROUND_Y - this.h - 0.01; }
+};
+// The turkey's collision box, computed plainly (ducking shrinks it).
+function turkeyBox() {
+  var duck = turkey.ducking && turkey.onGround();
+  if (duck) return { x: turkey.x + 6, y: GROUND_Y - 34, w: turkey.w - 10, h: 34 };
+  return { x: turkey.x + 8, y: turkey.y + 6, w: turkey.w - 14, h: turkey.h - 8 };
+}
+
+function resetRun() {
+  score = 0; cornCount = 0; distanceM = 0; runTime = 0;
+  hearts = 3; invincibleT = 0; flashT = 0;
+  farmerGap = 300; worldX = 0; speedPx = 335;
+  obstacles = []; corns = []; particles = []; floaters = [];
+  spawnIn = 520; shakeT = 0; zoneBannerT = 2.2; lastZone = 0;
+  turkey.y = GROUND_Y - turkey.h; turkey.vy = 0; turkey.jumps = 0; turkey.ducking = false;
+}
+function startRun() { resetRun(); state = 'playing'; ensureAudio(); }
+
+// ---------- obstacles & pickups ----------
+// kind: fence | hay | dog | puddle | oven | knife (hanging, duck) | farmhand
+var OBSTACLE_DEFS = {
+  fence:    { w: 54,  h: 62 },
+  hay:      { w: 62,  h: 52 },
+  dog:      { w: 66,  h: 44, chase: 46 },     // runs toward the turkey
+  puddle:   { w: 84,  h: 12 },
+  oven:     { w: 92,  h: 84 },
+  knife:    { w: 30,  h: 118, hanging: true }, // duck under the swing
+  farmhand: { w: 46,  h: 104 }
+};
+function spawnObstacle() {
+  var zi = zoneIndex(distanceM);
+  var pool;
+  if (zi === 0) pool = ['fence', 'hay', 'fence', 'dog', 'hay', 'puddle'];
+  else if (zi === 1) pool = ['fence', 'hay', 'dog', 'puddle', 'dog', 'hay', 'fence'];
+  else pool = ['oven', 'knife', 'farmhand', 'oven', 'knife', 'dog', 'farmhand', 'hay'];
+  var kind = pick(pool);
+  var def = OBSTACLE_DEFS[kind];
+  var ob = { kind: kind, x: W + 60, w: def.w, h: def.h, passed: false, phase: rand(0, 6.28), swing: rand(0, 6.28) };
+  if (def.hanging) { ob.y = 168; }                       // blade hangs into duck space
+  else if (kind === 'puddle') { ob.y = GROUND_Y - 6; }
+  else { ob.y = GROUND_Y - def.h; }
+  obstacles.push(ob);
+  // Corn often trails an obstacle: a reason to take the risky line.
+  if (rng() < 0.62) {
+    var n = 3 + Math.floor(rng() * 3), high = (kind === 'knife') ? false : rng() < 0.5;
+    for (var i = 0; i < n; i++) {
+      corns.push({ x: W + 60 + def.w + 40 + i * 44, y: high ? GROUND_Y - 150 - Math.sin(i / (n - 1) * Math.PI) * 40 : GROUND_Y - 46, taken: false, phase: rand(0, 6.28) });
+    }
+  } else if (rng() < 0.4) {
+    corns.push({ x: W + 200, y: GROUND_Y - 46, taken: false, golden: rng() < 0.22, phase: rand(0, 6.28) });
+  }
+  var base = rand(430, 720) - zoneIndex(distanceM) * 40;
+  spawnIn = Math.max(300, base);
+}
+function obstacleBox(ob) {
+  if (ob.kind === 'knife') return { x: ob.x + 4, y: ob.y, w: ob.w - 8, h: ob.h };
+  if (ob.kind === 'puddle') return { x: ob.x + 4, y: GROUND_Y - 10, w: ob.w - 8, h: 12 };
+  return { x: ob.x + 4, y: ob.y + 4, w: ob.w - 8, h: ob.h - 2 };
+}
+
+// ---------- particles & floating text ----------
+function burst(x, y, color, n, spread) {
+  for (var i = 0; i < n; i++) particles.push({ x: x, y: y, vx: rand(-spread, spread), vy: rand(-spread, -20), life: rand(0.3, 0.8), t: 0, color: color, r: rand(2, 5) });
+}
+function floatText(x, y, text, color) { floaters.push({ x: x, y: y, text: text, color: color, t: 0, life: 1.0 }); }
+
+// ---------- input ----------
+var keys = {};
+function pressJump() {
+  ensureAudio();
+  if (state === 'title') { startRun(); return; }
+  if (state === 'caught' || state === 'escaped') { startRun(); return; }
+  if (state !== 'playing') return;
+  if (turkey.onGround()) { turkey.vy = JUMP_VEL; turkey.jumps = 1; turkey.flapT = 0.25; sndJump(); burst(turkey.x + 20, GROUND_Y, '#c9a06a', 5, 90); }
+  else if (turkey.jumps < 2) { turkey.vy = DOUBLE_JUMP_VEL; turkey.jumps = 2; turkey.flapT = 0.35; sndDouble(); burst(turkey.x + 30, turkey.y + 50, '#ffffff', 6, 70); }
+}
+function setDuck(down) {
+  if (state === 'playing') turkey.ducking = down;
+  if (down && state === 'playing' && !turkey.onGround()) turkey.vy = Math.max(turkey.vy, 1500); // fast-fall
+}
+document.addEventListener('keydown', function (e) {
+  var k = e.key;
+  if (k === ' ' || k === 'ArrowUp' || k === 'ArrowDown') e.preventDefault();
+  if (keys[k]) return; keys[k] = true;
+  if (k === ' ' || k === 'w' || k === 'W' || k === 'ArrowUp') pressJump();
+  else if (k === 'ArrowDown' || k === 's' || k === 'S') setDuck(true);
+  else if (k === 'Enter') { if (state !== 'playing' && state !== 'paused') startRun(); }
+  else if (k === 'p' || k === 'P') { if (state === 'playing') state = 'paused'; else if (state === 'paused') state = 'playing'; }
+  else if (k === 'm' || k === 'M') { muted = !muted; }
+});
+document.addEventListener('keyup', function (e) {
+  keys[e.key] = false;
+  if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') setDuck(false);
+});
+function canvasPos(evt) {
+  var r = canvas.getBoundingClientRect();
+  return { x: (evt.clientX - r.left) * (W / r.width), y: (evt.clientY - r.top) * (H / r.height) };
+}
+canvas.addEventListener('mousedown', function (e) {
+  var p = canvasPos(e);
+  for (var i = 0; i < buttons.length; i++) {
+    var b = buttons[i];
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.action(); return; }
+  }
+  pressJump();
+});
+canvas.addEventListener('touchstart', function (e) { e.preventDefault(); pressJump(); }, { passive: false });
+
+// ---------- run outcomes ----------
+function endRun(escaped) {
+  state = escaped ? 'escaped' : 'caught';
+  if (escaped) { score += 500 + hearts * 100; sndFree(); burst(turkey.x + 40, turkey.y, '#7ec850', 26, 220); }
+  else sndCaught();
+  if (score > bestScore) { bestScore = score; store.set('gobbleRunBest', String(bestScore)); }
+  if (Math.floor(distanceM) > bestDist) { bestDist = Math.floor(distanceM); store.set('gobbleRunBestDist', String(bestDist)); }
+}
+function takeHit(ob) {
+  hearts -= 1; invincibleT = 1.3; flashT = 0.35; shakeT = 0.3;
+  farmerGap = Math.max(52, farmerGap - 130);
+  sndHit();
+  burst(turkey.x + 30, turkey.y + 26, '#e8e0d0', 12, 180);
+  floatText(turkey.x + 10, turkey.y - 24, 'OUCH!', '#d93a2b');
+  if (hearts <= 0) endRun(false);
+}
+
+// ---------- update ----------
+function update(dt) {
+  if (state !== 'playing') return;
+  runTime += dt;
+  speedPx = 335 + Math.min(305, distanceM * 0.21);          // the run keeps speeding up
+  var dx = speedPx * dt;
+  worldX += dx;
+  distanceM = worldX / PX_PER_M;
+  score += Math.round(dx / PX_PER_M * 2);
+
+  var zi = zoneIndex(distanceM);
+  if (zi !== lastZone) { lastZone = zi; zoneBannerT = 2.2; }
+  if (zoneBannerT > 0) zoneBannerT -= dt;
+  if (invincibleT > 0) invincibleT -= dt;
+  if (flashT > 0) flashT -= dt;
+  if (shakeT > 0) shakeT -= dt;
+
+  // Turkey physics.
+  turkey.vy += GRAVITY * dt;
+  turkey.y += turkey.vy * dt;
+  if (turkey.y >= GROUND_Y - turkey.h) {
+    if (!turkey.onGround()) burst(turkey.x + 24, GROUND_Y, '#c9a06a', 4, 60);
+    turkey.y = GROUND_Y - turkey.h; turkey.vy = 0; turkey.jumps = 0;
+  }
+  turkey.runPhase += dt * (6 + speedPx / 60);
+  if (turkey.flapT > 0) turkey.flapT -= dt;
+
+  // The farmer always gains a little; corn and clean jumps push him back.
+  farmerGap -= 24 * dt;
+  if (farmerGap <= 44) { farmerGap = 44; endRun(false); return; }
+  if (farmerGap > 430) farmerGap = 430;
+
+  // Spawning.
+  spawnIn -= dx;
+  if (spawnIn <= 0) spawnObstacle();
+
+  // Obstacles.
+  var tb = turkeyBox();
+  for (var i = obstacles.length - 1; i >= 0; i--) {
+    var ob = obstacles[i];
+    ob.x -= dx + (OBSTACLE_DEFS[ob.kind].chase ? OBSTACLE_DEFS[ob.kind].chase * dt : 0);
+    ob.swing += dt * 2.2;
+    if (!ob.passed && ob.x + ob.w < turkey.x) {
+      ob.passed = true; score += 15; farmerGap = Math.min(430, farmerGap + 26);
+    }
+    if (ob.x + ob.w < -80) { obstacles.splice(i, 1); continue; }
+    if (invincibleT <= 0 && rectsHit(tb, obstacleBox(ob))) {
+      if (ob.kind === 'puddle') {
+        // Mud costs momentum, not a heart: the farmer closes in.
+        farmerGap = Math.max(52, farmerGap - 55); invincibleT = 0.9; sndStumble();
+        floatText(turkey.x + 6, turkey.y - 22, 'SPLAT!', '#8a6d3b');
+        burst(turkey.x + 30, GROUND_Y, '#7a5c33', 8, 120);
+        obstacles.splice(i, 1);
+      } else {
+        obstacles.splice(i, 1);
+        takeHit(ob);
+        if (state !== 'playing') return;
+      }
+      tb = turkeyBox();
+    }
+  }
+
+  // Corn.
+  for (var j = corns.length - 1; j >= 0; j--) {
+    var c = corns[j];
+    c.x -= dx; c.phase += dt * 3;
+    if (c.x < -40) { corns.splice(j, 1); continue; }
+    var cb = { x: c.x - 13, y: c.y - 16, w: 26, h: 32 };
+    if (!c.taken && rectsHit(tb, cb)) {
+      c.taken = true; corns.splice(j, 1); cornCount += 1;
+      var pts = c.golden ? 100 : 25;
+      score += pts; farmerGap = Math.min(430, farmerGap + (c.golden ? 60 : 30));
+      sndCorn();
+      floatText(c.x - 8, c.y - 30, '+' + pts, c.golden ? '#e8a812' : '#3f7d23');
+      burst(c.x, c.y, c.golden ? '#ffd94d' : '#f2c230', 7, 110);
+    }
+  }
+
+  // Particles & floaters.
+  for (var p = particles.length - 1; p >= 0; p--) {
+    var pt = particles[p]; pt.t += dt;
+    if (pt.t >= pt.life) { particles.splice(p, 1); continue; }
+    pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 500 * dt;
+  }
+  for (var f = floaters.length - 1; f >= 0; f--) {
+    var fl = floaters[f]; fl.t += dt; fl.y -= 44 * dt;
+    if (fl.t >= fl.life) floaters.splice(f, 1);
+  }
+
+  if (distanceM >= GOAL_M) endRun(true);
+}
+
+// ---------- drawing ----------
+function drawBackground() {
+  var z = zoneAt(distanceM);
+  var grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, z.skyTop); grad.addColorStop(0.55, z.sky); grad.addColorStop(1, '#e8b06a');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+
+  // Sun with a warm halo.
+  ctx.fillStyle = 'rgba(255,236,170,0.5)';
+  ctx.beginPath(); ctx.arc(1085, 118, 74, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#ffdf7e';
+  ctx.beginPath(); ctx.arc(1085, 118, 48, 0, 6.29); ctx.fill();
+
+  // Clouds drift slowly.
+  ctx.fillStyle = 'rgba(255,250,238,0.85)';
+  var ci, cx;
+  for (ci = 0; ci < 5; ci++) {
+    cx = ((ci * 340 + 120 - worldX * 0.12) % (W + 260) + W + 260) % (W + 260) - 130;
+    var cy = 66 + (ci % 3) * 44;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 26, 0, 6.29); ctx.arc(cx + 30, cy + 4, 20, 0, 6.29); ctx.arc(cx - 30, cy + 5, 18, 0, 6.29);
+    ctx.fill();
+  }
+
+  // Far hills / tree line.
+  ctx.fillStyle = z.far;
+  ctx.beginPath(); ctx.moveTo(0, GROUND_Y);
+  for (var hx = 0; hx <= W; hx += 32) {
+    var off = (hx + worldX * 0.3) * 0.011;
+    ctx.lineTo(hx, GROUND_Y - 120 - Math.sin(off) * 34 - Math.sin(off * 2.7) * 12);
+  }
+  ctx.lineTo(W, GROUND_Y); ctx.closePath(); ctx.fill();
+
+  // Near hill band.
+  ctx.fillStyle = z.hill;
+  ctx.beginPath(); ctx.moveTo(0, GROUND_Y);
+  for (var nx = 0; nx <= W; nx += 32) {
+    var noff = (nx + worldX * 0.55) * 0.017;
+    ctx.lineTo(nx, GROUND_Y - 44 - Math.sin(noff) * 16);
+  }
+  ctx.lineTo(W, GROUND_Y); ctx.closePath(); ctx.fill();
+
+  drawSceneryProps();
+
+  // Ground: dirt track with scrolling dashes and grass fringe.
+  ctx.fillStyle = '#9c6b3f'; ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  ctx.fillStyle = '#7d9b3a'; ctx.fillRect(0, GROUND_Y, W, 12);
+  ctx.fillStyle = '#8a5a30';
+  var dashOff = -(worldX % 90);
+  for (var dx2 = dashOff; dx2 < W; dx2 += 90) ctx.fillRect(dx2, GROUND_Y + 52, 44, 7);
+  ctx.fillStyle = 'rgba(0,0,0,0.08)';
+  for (var gx = -(worldX % 47); gx < W; gx += 47) ctx.fillRect(gx, GROUND_Y + 84, 22, 5);
+}
+
+// Set dressing that changes with the zone: barn & fence, corn rows, farmhouse.
+function drawSceneryProps() {
+  var zi = zoneIndex(distanceM);
+  var spacing = 460;
+  var start = -(worldX % spacing);
+  for (var x = start - spacing; x < W + spacing; x += spacing) {
+    var slot = Math.round((x + worldX) / spacing);
+    if (zi === 0) {
+      // fence posts rolling by
+      ctx.fillStyle = '#8a5a30';
+      for (var fp = 0; fp < 4; fp++) ctx.fillRect(x + fp * 44, GROUND_Y - 66, 9, 66);
+      ctx.fillRect(x - 4, GROUND_Y - 58, 190, 8); ctx.fillRect(x - 4, GROUND_Y - 30, 190, 8);
+      if (slot % 3 === 0) { // the big red barn
+        ctx.fillStyle = '#b03a2a'; ctx.fillRect(x + 210, GROUND_Y - 190, 170, 190);
+        ctx.fillStyle = '#7e271b';
+        ctx.beginPath(); ctx.moveTo(x + 196, GROUND_Y - 190); ctx.lineTo(x + 295, GROUND_Y - 258); ctx.lineTo(x + 394, GROUND_Y - 190); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#f3e2c2'; ctx.fillRect(x + 272, GROUND_Y - 110, 46, 110);
+        ctx.strokeStyle = '#7e271b'; ctx.lineWidth = 4; ctx.strokeRect(x + 272, GROUND_Y - 110, 46, 110);
+      }
+    } else if (zi === 1) {
+      // corn stalks
+      for (var cs = 0; cs < 7; cs++) {
+        var sx = x + cs * 62, sh = 120 + ((slot * 7 + cs * 31) % 40);
+        ctx.strokeStyle = '#5d7d24'; ctx.lineWidth = 6;
+        ctx.beginPath(); ctx.moveTo(sx, GROUND_Y); ctx.lineTo(sx, GROUND_Y - sh); ctx.stroke();
+        ctx.fillStyle = '#e9b93b';
+        ctx.beginPath(); ctx.ellipse(sx + 8, GROUND_Y - sh + 26, 7, 15, 0.5, 0, 6.29); ctx.fill();
+        ctx.fillStyle = '#6f9430';
+        ctx.beginPath(); ctx.ellipse(sx - 12, GROUND_Y - sh / 2, 16, 6, -0.6, 0, 6.29); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(sx + 12, GROUND_Y - sh / 2 - 18, 16, 6, 0.6, 0, 6.29); ctx.fill();
+      }
+    } else {
+      // farmhouse with a smoking chimney — the kitchen waits inside
+      if (slot % 2 === 0) {
+        ctx.fillStyle = '#e8dcc4'; ctx.fillRect(x + 60, GROUND_Y - 170, 200, 170);
+        ctx.fillStyle = '#5d4632';
+        ctx.beginPath(); ctx.moveTo(x + 44, GROUND_Y - 170); ctx.lineTo(x + 160, GROUND_Y - 236); ctx.lineTo(x + 276, GROUND_Y - 170); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#8a8f96'; ctx.fillRect(x + 216, GROUND_Y - 226, 26, 54);
+        ctx.fillStyle = 'rgba(240,240,240,0.55)';
+        var puf = (runTime * 14 + slot * 30) % 60;
+        ctx.beginPath(); ctx.arc(x + 229, GROUND_Y - 232 - puf, 9 + puf / 5, 0, 6.29); ctx.fill();
+        ctx.fillStyle = '#ffd76a'; ctx.fillRect(x + 92, GROUND_Y - 128, 34, 34); ctx.fillRect(x + 196, GROUND_Y - 128, 34, 34);
+        ctx.fillStyle = '#6b4a2c'; ctx.fillRect(x + 143, GROUND_Y - 96, 36, 96);
+      } else {
+        ctx.fillStyle = '#8a5a30';
+        for (var bp = 0; bp < 3; bp++) ctx.fillRect(x + bp * 52, GROUND_Y - 58, 9, 58);
+        ctx.fillRect(x - 4, GROUND_Y - 50, 150, 8);
+      }
+    }
+  }
+  // The Freedom Forest gate appears at the finish.
+  if (distanceM > GOAL_M - 60) {
+    var gateX = turkey.x + (GOAL_M - distanceM) * PX_PER_M;
+    if (gateX < W + 200) {
+      ctx.fillStyle = '#4a7d2e';
+      for (var t = 0; t < 5; t++) {
+        var tx = gateX + 30 + t * 64;
+        ctx.fillRect(tx + 22, GROUND_Y - 90, 10, 90);
+        ctx.beginPath(); ctx.arc(tx + 27, GROUND_Y - 120, 44 - (t % 2) * 8, 0, 6.29); ctx.fill();
+      }
+      ctx.fillStyle = '#fff7e0';
+      ctx.font = 'bold 26px Georgia'; ctx.textAlign = 'center';
+      ctx.fillText('FREEDOM FOREST', gateX + 170, GROUND_Y - 208);
+    }
+  }
+}
+
+// ---------- characters & obstacles ----------
+function drawTurkey() {
+  var blink = invincibleT > 0 && Math.floor(runTime * 14) % 2 === 0;
+  ctx.save();
+  ctx.globalAlpha = blink ? 0.35 : 1;
+  var duck = turkey.ducking && turkey.onGround();
+  var cx = turkey.x + 32, cy = turkey.y + 30;
+  if (duck) cy = GROUND_Y - 20;
+  var bob = turkey.onGround() && !duck ? Math.sin(turkey.runPhase * 2) * 2.5 : 0;
+  cy += bob;
+
+  // Tail feathers: a fan of autumn colours behind the body.
+  var fan = duck ? 0.5 : 1;
+  var featherCols = ['#b5542a', '#d9822b', '#8a4b23', '#c96a35', '#a03d24'];
+  for (var i = 0; i < 5; i++) {
+    var ang = (-0.95 + i * 0.34) * fan;
+    ctx.save();
+    ctx.translate(cx - 20, cy - 2);
+    ctx.rotate(ang - 1.35);
+    ctx.fillStyle = featherCols[i];
+    ctx.beginPath(); ctx.ellipse(0, -26, 9, 30, 0, 0, 6.29); ctx.fill();
+    ctx.fillStyle = 'rgba(255,220,160,0.7)';
+    ctx.beginPath(); ctx.ellipse(0, -44, 4.5, 9, 0, 0, 6.29); ctx.fill();
+    ctx.restore();
+  }
+  // Legs (skip when ducking).
+  if (!duck) {
+    ctx.strokeStyle = '#e08a1e'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    var l1 = turkey.onGround() ? Math.sin(turkey.runPhase * 2) * 13 : 8;
+    var l2 = turkey.onGround() ? -Math.sin(turkey.runPhase * 2) * 13 : -4;
+    ctx.beginPath(); ctx.moveTo(cx - 4, cy + 20); ctx.lineTo(cx - 4 + l1, cy + 34); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(cx + 10, cy + 20); ctx.lineTo(cx + 10 + l2, cy + 34); ctx.stroke();
+  }
+  // Body.
+  ctx.fillStyle = '#8a5a34';
+  ctx.beginPath(); ctx.ellipse(cx, cy, duck ? 36 : 31, duck ? 17 : 24, duck ? -0.12 : 0, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#a06a3c';
+  ctx.beginPath(); ctx.ellipse(cx + 4, cy - 4, 22, 15, 0, 0, 6.29); ctx.fill();
+  // Wing — flaps hard on a double jump.
+  var flap = turkey.flapT > 0 ? Math.sin(runTime * 40) * 0.7 : Math.sin(turkey.runPhase) * 0.12;
+  ctx.save();
+  ctx.translate(cx - 2, cy - 2); ctx.rotate(-0.4 + flap * 0.5);
+  ctx.fillStyle = '#6e4525';
+  ctx.beginPath(); ctx.ellipse(-6, 4, 17, 9, -0.5, 0, 6.29); ctx.fill();
+  ctx.restore();
+  // Head, beak, wattle, snood.
+  var hx = cx + (duck ? 34 : 26), hy = cy - (duck ? 6 : 22);
+  ctx.fillStyle = '#7d7f85';
+  ctx.beginPath(); ctx.arc(hx, hy, 12, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#5d84a6';
+  ctx.beginPath(); ctx.arc(hx + 2, hy - 4, 8, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#f2a81d';
+  ctx.beginPath(); ctx.moveTo(hx + 10, hy - 2); ctx.lineTo(hx + 24, hy + 2); ctx.lineTo(hx + 10, hy + 6); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#d93a2b';
+  ctx.beginPath(); ctx.ellipse(hx + 6, hy + 10, 4.5, 8, 0.2, 0, 6.29); ctx.fill();   // wattle
+  ctx.beginPath(); ctx.ellipse(hx + 12, hy - 8, 3, 6, 0.7, 0, 6.29); ctx.fill();   // snood
+  ctx.fillStyle = '#1d1d1d';
+  ctx.beginPath(); ctx.arc(hx + 5, hy - 3, 2.4, 0, 6.29); ctx.fill();              // eye
+  ctx.restore();
+}
+
+function drawFarmer() {
+  // The farmer runs in from the left; farmerGap is his distance to the turkey.
+  var fx = turkey.x - farmerGap + 6;
+  if (fx < -90) return;
+  var fy = GROUND_Y;
+  var bob = Math.abs(Math.sin(runTime * 9)) * 5;
+  ctx.save();
+  ctx.translate(fx, fy - bob);
+  // Legs in overalls, pumping.
+  ctx.strokeStyle = '#33549e'; ctx.lineWidth = 10; ctx.lineCap = 'round';
+  var s = Math.sin(runTime * 9) * 16;
+  ctx.beginPath(); ctx.moveTo(0, -52); ctx.lineTo(s, -4); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -52); ctx.lineTo(-s, -4); ctx.stroke();
+  // Boots.
+  ctx.fillStyle = '#4a3220';
+  ctx.fillRect(s - 4, -8, 18, 7); ctx.fillRect(-s - 14, -8, 18, 7);
+  // Body: plaid shirt + overalls.
+  ctx.fillStyle = '#33549e'; ctx.fillRect(-17, -108, 36, 60);
+  ctx.fillStyle = '#c23b2a'; ctx.fillRect(-21, -118, 44, 26);
+  ctx.fillStyle = '#a02c1e'; ctx.fillRect(-21, -105, 44, 5);
+  // Arm reaching for the turkey.
+  ctx.strokeStyle = '#c23b2a'; ctx.lineWidth = 9;
+  var reach = 26 + Math.sin(runTime * 9) * 5;
+  ctx.beginPath(); ctx.moveTo(14, -108); ctx.lineTo(14 + reach, -88); ctx.stroke();
+  ctx.strokeStyle = '#e8b98a';
+  ctx.beginPath(); ctx.moveTo(14 + reach, -88); ctx.lineTo(20 + reach, -84); ctx.stroke();
+  // Head + straw hat.
+  ctx.fillStyle = '#e8b98a';
+  ctx.beginPath(); ctx.arc(2, -132, 14, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#e5c15c'; ctx.fillRect(-18, -146, 42, 7);
+  ctx.fillRect(-9, -158, 24, 13);
+  // Pitchfork in the other hand.
+  ctx.strokeStyle = '#7a5a30'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(-16, -104); ctx.lineTo(-34, -58); ctx.stroke();
+  ctx.strokeStyle = '#9aa0a6'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-40, -66); ctx.lineTo(-34, -52); ctx.moveTo(-34, -68); ctx.lineTo(-34, -52); ctx.moveTo(-28, -66); ctx.lineTo(-34, -52); ctx.stroke();
+  ctx.restore();
+  if (farmerGap < 120 && state === 'playing') {
+    ctx.fillStyle = '#d93a2b';
+    ctx.font = 'bold 30px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText('!', fx + 4, GROUND_Y - 178 - bob);
+  }
+}
+
+function drawObstacle(ob) {
+  ctx.save();
+  var x = ob.x, w = ob.w;
+  if (ob.kind === 'fence') {
+    ctx.fillStyle = '#a06a38';
+    ctx.fillRect(x + 4, ob.y + 6, 8, ob.h - 6); ctx.fillRect(x + w - 12, ob.y + 6, 8, ob.h - 6);
+    ctx.fillStyle = '#b57e42';
+    ctx.fillRect(x, ob.y + 14, w, 10); ctx.fillRect(x, ob.y + 36, w, 10);
+    ctx.fillStyle = '#8a5a30';
+    ctx.beginPath(); ctx.moveTo(x + 4, ob.y + 6); ctx.lineTo(x + 8, ob.y - 4); ctx.lineTo(x + 12, ob.y + 6); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x + w - 12, ob.y + 6); ctx.lineTo(x + w - 8, ob.y - 4); ctx.lineTo(x + w - 4, ob.y + 6); ctx.closePath(); ctx.fill();
+  } else if (ob.kind === 'hay') {
+    ctx.fillStyle = '#e0aa3e';
+    ctx.beginPath(); ctx.ellipse(x + w / 2, ob.y + ob.h / 2 + 4, w / 2, ob.h / 2, 0, 0, 6.29); ctx.fill();
+    ctx.strokeStyle = '#b9832a'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.ellipse(x + w / 2, ob.y + ob.h / 2 + 4, w / 2 - 8, ob.h / 2 - 7, 0, 0, 6.29); ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(x + w / 2, ob.y + ob.h / 2 + 4, w / 2 - 18, ob.h / 2 - 14, 0, 0, 6.29); ctx.stroke();
+    ctx.strokeStyle = '#8a5a30'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(x + w / 2 - 4, ob.y + 2); ctx.lineTo(x + w / 2 - 4, ob.y + ob.h); ctx.stroke();
+  } else if (ob.kind === 'dog') {
+    var by = GROUND_Y - 6, run = Math.sin(runTime * 16 + ob.phase) * 6;
+    ctx.fillStyle = '#7a4a26';
+    ctx.beginPath(); ctx.ellipse(x + 32, by - 26, 28, 15, 0, 0, 6.29); ctx.fill();      // body
+    ctx.beginPath(); ctx.arc(x + 58, by - 38, 12, 0, 6.29); ctx.fill();                  // head
+    ctx.beginPath(); ctx.ellipse(x + 52, by - 48, 5, 10, 0.5, 0, 6.29); ctx.fill();      // ear
+    ctx.strokeStyle = '#7a4a26'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x + 6, by - 30); ctx.quadraticCurveTo(x - 8, by - 44, x - 2, by - 54 + run); ctx.stroke(); // tail
+    ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(x + 16, by - 14); ctx.lineTo(x + 12 + run, by); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 46, by - 14); ctx.lineTo(x + 50 - run, by); ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.moveTo(x + 62, by - 32); ctx.lineTo(x + 68, by - 32); ctx.lineTo(x + 65, by - 26); ctx.closePath(); ctx.fill(); // teeth
+    ctx.fillStyle = '#1d1d1d'; ctx.beginPath(); ctx.arc(x + 61, by - 40, 2.2, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#d93a2b'; ctx.fillRect(x + 44, by - 34, 14, 6);                    // collar
+  } else if (ob.kind === 'puddle') {
+    ctx.fillStyle = '#6e5136';
+    ctx.beginPath(); ctx.ellipse(x + w / 2, GROUND_Y - 2, w / 2, 9, 0, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#86643f';
+    ctx.beginPath(); ctx.ellipse(x + w / 2 - 10, GROUND_Y - 3, w / 4, 5, 0, 0, 6.29); ctx.fill();
+  } else if (ob.kind === 'oven') {
+    ctx.fillStyle = '#3f4348'; ctx.fillRect(x, ob.y, w, ob.h);
+    ctx.fillStyle = '#2c2f33'; ctx.fillRect(x, ob.y, w, 14);
+    ctx.fillStyle = '#565b61';
+    for (var b = 0; b < 4; b++) { ctx.beginPath(); ctx.arc(x + 14 + b * 22, ob.y + 7, 5, 0, 6.29); ctx.fill(); }
+    // Oven mouth with live flames — dinner's destination, avoided.
+    ctx.fillStyle = '#191b1d'; ctx.fillRect(x + 12, ob.y + 26, w - 24, ob.h - 38);
+    var fl = Math.sin(runTime * 11 + ob.phase) * 4;
+    ctx.fillStyle = '#e86a17';
+    ctx.beginPath(); ctx.moveTo(x + 18, ob.y + ob.h - 12);
+    ctx.quadraticCurveTo(x + 30, ob.y + 34 + fl, x + 40, ob.y + ob.h - 12);
+    ctx.quadraticCurveTo(x + 50, ob.y + 42 - fl, x + 58, ob.y + ob.h - 12);
+    ctx.quadraticCurveTo(x + 66, ob.y + 36 + fl, x + w - 18, ob.y + ob.h - 12);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#ffc63d';
+    ctx.beginPath(); ctx.moveTo(x + 28, ob.y + ob.h - 12);
+    ctx.quadraticCurveTo(x + 46, ob.y + 52, x + w - 28, ob.y + ob.h - 12);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#cfd4d9'; ctx.font = 'bold 13px Georgia'; ctx.textAlign = 'center';
+    ctx.fillText('ROAST-O-MATIC', x + w / 2, ob.y + 20);
+  } else if (ob.kind === 'knife') {
+    // A carving knife on a rope, swinging from a branch above: duck!
+    var pivotX = x + 15, pivotY = 96;
+    var ang = Math.sin(ob.swing) * 0.38;
+    ctx.strokeStyle = '#6e4525'; ctx.lineWidth = 9;
+    ctx.beginPath(); ctx.moveTo(pivotX - 90, pivotY - 26); ctx.quadraticCurveTo(pivotX, pivotY - 44, pivotX + 110, pivotY - 20); ctx.stroke(); // branch
+    ctx.fillStyle = '#4a7d2e';
+    ctx.beginPath(); ctx.ellipse(pivotX - 60, pivotY - 30, 20, 9, -0.4, 0, 6.29); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(pivotX + 70, pivotY - 26, 18, 8, 0.3, 0, 6.29); ctx.fill();
+    ctx.save();
+    ctx.translate(pivotX, pivotY); ctx.rotate(ang);
+    ctx.strokeStyle = '#8a7a5f'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, 62); ctx.stroke();                 // rope
+    ctx.fillStyle = '#5d4632'; ctx.fillRect(-5, 60, 10, 26);                            // handle
+    ctx.fillStyle = '#d7dde2';                                                          // blade
+    ctx.beginPath(); ctx.moveTo(-4, 86); ctx.lineTo(13, 86); ctx.lineTo(13, 150); ctx.quadraticCurveTo(13, 172, -2, 176); ctx.lineTo(-4, 120); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.65)'; ctx.fillRect(8, 92, 3, 62);
+    ctx.restore();
+  } else if (ob.kind === 'farmhand') {
+    // A farmhand with a net, standing tall: time your jump.
+    var fy2 = GROUND_Y, bob2 = Math.abs(Math.sin(runTime * 7 + ob.phase)) * 3;
+    ctx.save(); ctx.translate(x + 23, fy2 - bob2);
+    ctx.strokeStyle = '#5d6e46'; ctx.lineWidth = 9; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(0, -44); ctx.lineTo(-9, 0); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, -44); ctx.lineTo(10, 0); ctx.stroke();
+    ctx.fillStyle = '#5d6e46'; ctx.fillRect(-15, -96, 32, 56);
+    ctx.fillStyle = '#7d8c5e'; ctx.fillRect(-15, -96, 32, 16);
+    ctx.strokeStyle = '#5d6e46'; ctx.lineWidth = 8;
+    ctx.beginPath(); ctx.moveTo(12, -88); ctx.lineTo(30, -64); ctx.stroke();
+    ctx.fillStyle = '#e8b98a'; ctx.beginPath(); ctx.arc(1, -110, 12, 0, 6.29); ctx.fill();
+    ctx.fillStyle = '#3f4a30'; ctx.fillRect(-13, -120, 30, 6); ctx.fillRect(-6, -130, 18, 11);
+    // Net held high.
+    ctx.strokeStyle = '#8a7a5f'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(30, -64); ctx.lineTo(44, -96); ctx.stroke();
+    ctx.strokeStyle = 'rgba(230,230,220,0.8)'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(44, -108, 17, 0, 6.29); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(27, -108); ctx.lineTo(61, -108); ctx.moveTo(44, -125); ctx.lineTo(44, -91); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawCorn(c) {
+  var bob = Math.sin(c.phase) * 3;
+  ctx.save(); ctx.translate(c.x, c.y + bob);
+  ctx.fillStyle = c.golden ? '#ffd94d' : '#f2c230';
+  ctx.beginPath(); ctx.ellipse(0, 0, 9, 16, 0.35, 0, 6.29); ctx.fill();
+  ctx.fillStyle = c.golden ? '#e8a812' : '#d9a41f';
+  for (var r = -10; r <= 10; r += 7) { ctx.beginPath(); ctx.arc(Math.sin(r) * 2, r, 1.8, 0, 6.29); ctx.fill(); }
+  ctx.fillStyle = '#5d7d24';
+  ctx.beginPath(); ctx.ellipse(-8, 10, 10, 4.5, -0.7, 0, 6.29); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(8, 12, 10, 4.5, 0.7, 0, 6.29); ctx.fill();
+  if (c.golden) { ctx.fillStyle = 'rgba(255,230,120,0.5)'; ctx.beginPath(); ctx.arc(0, 0, 22, 0, 6.29); ctx.fill(); }
+  ctx.restore();
+}
+
+// ---------- HUD ----------
+function drawHeart(x, y, filled) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(1.15, 1.15);
+  ctx.fillStyle = filled ? '#d93a2b' : 'rgba(60,30,20,0.35)';
+  ctx.beginPath();
+  ctx.moveTo(0, 8);
+  ctx.bezierCurveTo(-16, -6, -8, -18, 0, -8);
+  ctx.bezierCurveTo(8, -18, 16, -6, 0, 8);
+  ctx.fill(); ctx.restore();
+}
+function drawHUD() {
+  // Score panel.
+  ctx.fillStyle = 'rgba(46,26,12,0.72)';
+  ctx.beginPath(); ctx.roundRect(18, 16, 300, 84, 12); ctx.fill();
+  ctx.fillStyle = '#ffe9bd'; ctx.textAlign = 'left';
+  ctx.font = 'bold 30px Georgia';
+  ctx.fillText('SCORE ' + score, 36, 54);
+  ctx.font = '18px Georgia'; ctx.fillStyle = '#f2c98a';
+  ctx.fillText('CORN x' + cornCount + '    BEST ' + Math.max(bestScore, score), 36, 84);
+
+  // Hearts.
+  for (var i = 0; i < 3; i++) drawHeart(352 + i * 40, 48, i < hearts);
+
+  // Distance + progress to freedom.
+  ctx.fillStyle = 'rgba(46,26,12,0.72)';
+  ctx.beginPath(); ctx.roundRect(872, 16, 390, 84, 12); ctx.fill();
+  ctx.fillStyle = '#ffe9bd'; ctx.font = 'bold 26px Georgia'; ctx.textAlign = 'right';
+  ctx.fillText(Math.floor(distanceM) + ' m / ' + GOAL_M + ' m', 1244, 50);
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.beginPath(); ctx.roundRect(892, 62, 350, 16, 8); ctx.fill();
+  ctx.fillStyle = '#7ec850';
+  ctx.beginPath(); ctx.roundRect(892, 62, Math.max(16, 350 * clamp(distanceM / GOAL_M, 0, 1)), 16, 8); ctx.fill();
+  ctx.fillStyle = '#fff7e0'; ctx.font = '15px Georgia'; ctx.textAlign = 'right';
+  ctx.fillText(zoneAt(distanceM).name, 1244, 94);
+
+  // Farmer chase meter: how close dinner is.
+  ctx.fillStyle = 'rgba(46,26,12,0.72)';
+  ctx.beginPath(); ctx.roundRect(490, 16, 240, 40, 10); ctx.fill();
+  ctx.fillStyle = '#f2c98a'; ctx.font = 'bold 15px Georgia'; ctx.textAlign = 'left';
+  ctx.fillText('FARMER', 504, 41);
+  var danger = 1 - clamp((farmerGap - 44) / 386, 0, 1);
+  ctx.fillStyle = 'rgba(255,255,255,0.22)'; ctx.fillRect(578, 28, 138, 13);
+  ctx.fillStyle = danger > 0.72 ? '#d93a2b' : (danger > 0.45 ? '#e8862b' : '#7ec850');
+  ctx.fillRect(578, 28, 138 * danger, 13);
+
+  if (zoneBannerT > 0 && state === 'playing') {
+    ctx.globalAlpha = clamp(zoneBannerT, 0, 1);
+    ctx.fillStyle = '#fff7e0'; ctx.font = 'bold 44px Georgia'; ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(60,30,0,0.6)'; ctx.shadowBlur = 10;
+    ctx.fillText(zoneAt(distanceM).name, W / 2, 190);
+    ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  }
+  if (muted) {
+    ctx.fillStyle = 'rgba(46,26,12,0.6)'; ctx.font = '16px Georgia'; ctx.textAlign = 'right';
+    ctx.fillText('MUTED (M)', 1262, 130);
+  }
+}
+
+// ---------- screens ----------
+function panel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(43,24,10,0.88)';
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 18); ctx.fill();
+  ctx.strokeStyle = '#e8a54b'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 18); ctx.stroke();
+}
+function drawButton(x, y, w, h, label, action) {
+  ctx.fillStyle = '#c8541e';
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 12); ctx.fill();
+  ctx.fillStyle = '#7e2f0e';
+  ctx.beginPath(); ctx.roundRect(x, y + h - 8, w, 8, 4); ctx.fill();
+  ctx.fillStyle = '#fff7e0'; ctx.font = 'bold 26px Georgia'; ctx.textAlign = 'center';
+  ctx.fillText(label, x + w / 2, y + h / 2 + 9);
+  buttons.push({ x: x, y: y, w: w, h: h, action: action });
+}
+function starsFor(escaped) {
+  if (!escaped) return 0;
+  return hearts >= 3 ? 3 : (hearts === 2 ? 2 : 1);
+}
+function drawStar(x, y, r, filled) {
+  ctx.save(); ctx.translate(x, y);
+  ctx.fillStyle = filled ? '#ffd94d' : 'rgba(255,255,255,0.25)';
+  ctx.beginPath();
+  for (var i = 0; i < 10; i++) {
+    var ang = -Math.PI / 2 + i * Math.PI / 5, rad = i % 2 === 0 ? r : r * 0.45;
+    ctx[i ? 'lineTo' : 'moveTo'](Math.cos(ang) * rad, Math.sin(ang) * rad);
+  }
+  ctx.closePath(); ctx.fill(); ctx.restore();
+}
+
+function drawTitle() {
+  drawBackground();
+  // A posed Gus on the title screen.
+  var saveY = turkey.y, saveDuck = turkey.ducking;
+  turkey.y = GROUND_Y - turkey.h; turkey.ducking = false;
+  drawTurkey();
+  turkey.y = saveY; turkey.ducking = saveDuck;
+  drawFarmerPreview();
+  ctx.fillStyle = 'rgba(43,24,10,0.35)'; ctx.fillRect(0, 0, W, H);
+  panel(290, 92, 700, 470);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd94d'; ctx.font = 'bold 74px Georgia';
+  ctx.fillText('GOBBLE RUN', W / 2, 196);
+  ctx.fillStyle = '#ffe9bd'; ctx.font = 'italic 25px Georgia';
+  ctx.fillText('The Great Turkey Escape', W / 2, 238);
+  ctx.font = '21px Georgia'; ctx.fillStyle = '#f2ddba';
+  ctx.fillText('Thanksgiving eve. The oven is lit, the farmer is coming,', W / 2, 292);
+  ctx.fillText('and Gus the turkey has other plans. Run ' + GOAL_M + ' metres', W / 2, 322);
+  ctx.fillText('to the Freedom Forest — do not become dinner.', W / 2, 352);
+  ctx.font = '19px Georgia'; ctx.fillStyle = '#e8c88f';
+  ctx.fillText('SPACE / click — jump (twice = double jump)', W / 2, 398);
+  ctx.fillText('DOWN — duck under the carving knives    P — pause    M — mute', W / 2, 428);
+  ctx.fillText('Grab corn to push the farmer back. Three hits and it is gravy.', W / 2, 458);
+  drawButton(490, 478, 300, 58, 'START RUNNING', function () { startRun(); });
+  if (bestScore > 0) {
+    ctx.fillStyle = '#f2c98a'; ctx.font = '18px Georgia';
+    ctx.fillText('Best score ' + bestScore + '  ·  Best distance ' + bestDist + ' m', W / 2, 600);
+  }
+}
+function drawFarmerPreview() {
+  var saveGap = farmerGap; farmerGap = 330;
+  drawFarmer();
+  farmerGap = saveGap;
+}
+
+function drawEnd(escaped) {
+  drawBackground();
+  drawFarmer();
+  drawTurkey();
+  ctx.fillStyle = escaped ? 'rgba(24,52,16,0.45)' : 'rgba(52,16,10,0.5)';
+  ctx.fillRect(0, 0, W, H);
+  panel(340, 130, 600, 430);
+  ctx.textAlign = 'center';
+  if (escaped) {
+    ctx.fillStyle = '#a5e075'; ctx.font = 'bold 58px Georgia';
+    ctx.fillText('FREE AT LAST!', W / 2, 226);
+    ctx.fillStyle = '#eaf7d8'; ctx.font = '21px Georgia';
+    ctx.fillText('Gus bursts into the Freedom Forest, feathers intact.', W / 2, 272);
+    ctx.fillText('Somewhere behind him, a farmer orders pizza.', W / 2, 302);
+    var st = starsFor(true);
+    for (var i = 0; i < 3; i++) drawStar(W / 2 - 62 + i * 62, 356, 26, i < st);
+  } else {
+    ctx.fillStyle = '#ff9d7a'; ctx.font = 'bold 58px Georgia';
+    ctx.fillText('CAUGHT!', W / 2, 226);
+    ctx.fillStyle = '#f7e3d3'; ctx.font = '21px Georgia';
+    ctx.fillText('The farmer finally gets his hands on Gus at ' + Math.floor(distanceM) + ' m.', W / 2, 272);
+    ctx.fillText('So close to freedom. The oven stays hungry tonight — run again!', W / 2, 302);
+  }
+  ctx.fillStyle = '#ffe9bd'; ctx.font = 'bold 30px Georgia';
+  ctx.fillText('SCORE ' + score, W / 2, 402);
+  ctx.font = '20px Georgia'; ctx.fillStyle = '#f2ddba';
+  ctx.fillText('Distance ' + Math.floor(distanceM) + ' m  ·  Corn ' + cornCount + '  ·  Time ' + runTime.toFixed(1) + ' s', W / 2, 440);
+  ctx.fillText('Best ' + bestScore, W / 2, 472);
+  drawButton(490, 492, 300, 58, 'RUN AGAIN', function () { startRun(); });
+}
+
+function drawPaused() {
+  ctx.fillStyle = 'rgba(30,18,8,0.55)'; ctx.fillRect(0, 0, W, H);
+  panel(440, 250, 400, 180);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe9bd'; ctx.font = 'bold 44px Georgia';
+  ctx.fillText('PAUSED', W / 2, 330);
+  ctx.font = '20px Georgia'; ctx.fillStyle = '#f2ddba';
+  ctx.fillText('Press P to keep running', W / 2, 378);
+}
+
+// ---------- render ----------
+function render() {
+  buttons = [];
+  ctx.save();
+  if (shakeT > 0) ctx.translate(rand(-1, 1) * shakeT * 14, rand(-1, 1) * shakeT * 10);
+  if (state === 'title') {
+    drawTitle();
+  } else {
+    drawBackground();
+    for (var i = 0; i < corns.length; i++) drawCorn(corns[i]);
+    for (var j = 0; j < obstacles.length; j++) drawObstacle(obstacles[j]);
+    drawFarmer();
+    drawTurkey();
+    for (var p = 0; p < particles.length; p++) {
+      var pt = particles[p];
+      ctx.globalAlpha = 1 - pt.t / pt.life;
+      ctx.fillStyle = pt.color;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, 6.29); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (var f = 0; f < floaters.length; f++) {
+      var fl = floaters[f];
+      ctx.globalAlpha = 1 - fl.t / fl.life;
+      ctx.fillStyle = fl.color; ctx.font = 'bold 22px Georgia'; ctx.textAlign = 'center';
+      ctx.fillText(fl.text, fl.x, fl.y);
+    }
+    ctx.globalAlpha = 1;
+    if (flashT > 0) { ctx.fillStyle = 'rgba(217,58,43,' + (flashT * 0.5) + ')'; ctx.fillRect(0, 0, W, H); }
+    drawHUD();
+    if (state === 'paused') drawPaused();
+    if (state === 'caught') drawEnd(false);
+    if (state === 'escaped') drawEnd(true);
+  }
+  ctx.restore();
+}
+
+// ---------- main loop ----------
+var lastTs = 0;
+function frame(ts) {
+  var dt = Math.min(0.033, (ts - lastTs) / 1000 || 0.016);
+  lastTs = ts;
+  if (state === 'playing') update(dt);
+  else if (state === 'title') { runTime += dt; turkey.runPhase += dt * 9; }
+  render();
+  requestAnimationFrame(frame);
+}
+
+// ---------- staged scenes for screenshots (?shot=...) ----------
+// The maker captures real renders by opening the game with a shot name:
+// ?shot=title | run | danger | caught | free  (&seed= fixes the RNG).
+function stageShot(name) {
+  var q = new URLSearchParams(window.location.search);
+  var seed = parseInt(q.get('seed') || '7', 10);
+  rngState = (seed * 2654435761) | 0;
+  if (name === 'title') { state = 'title'; return; }
+  resetRun();
+  state = 'playing';
+  if (name === 'run') {
+    distanceM = 640; worldX = distanceM * PX_PER_M; lastZone = 1; zoneBannerT = 0;
+    score = 1240; cornCount = 9; farmerGap = 300;
+    obstacles.push({ kind: 'hay', x: 880, w: 62, h: 52, y: GROUND_Y - 52, passed: false, phase: 1, swing: 0 });
+    obstacles.push({ kind: 'dog', x: 1120, w: 66, h: 44, y: GROUND_Y - 44, passed: false, phase: 2, swing: 0 });
+    for (var i = 0; i < 4; i++) corns.push({ x: 620 + i * 44, y: GROUND_Y - 150 - Math.sin(i / 3 * Math.PI) * 40, taken: false, phase: i, golden: i === 3 });
+    turkey.y = GROUND_Y - 210; turkey.vy = -160; turkey.jumps = 1;
+  } else if (name === 'danger') {
+    distanceM = 1210; worldX = distanceM * PX_PER_M; lastZone = 2; zoneBannerT = 0;
+    score = 2380; cornCount = 16; hearts = 2; farmerGap = 128;
+    obstacles.push({ kind: 'oven', x: 990, w: 92, h: 84, y: GROUND_Y - 84, passed: false, phase: 1, swing: 0 });
+    obstacles.push({ kind: 'knife', x: 715, w: 30, h: 118, y: 168, passed: false, phase: 0, swing: 2.4 });
+    farmerGap = 150;
+  } else if (name === 'caught') {
+    distanceM = 1184; worldX = distanceM * PX_PER_M; lastZone = 2;
+    score = 2315; cornCount = 15; hearts = 0; runTime = 74.2; farmerGap = 58;
+    endRun(false);
+  } else if (name === 'free') {
+    distanceM = 1500; worldX = distanceM * PX_PER_M; lastZone = 2;
+    score = 3120; cornCount = 21; hearts = 2; runTime = 96.5;
+    endRun(true);
+  }
+}
+(function boot() {
+  var q = new URLSearchParams(window.location.search);
+  var shot = q.get('shot');
+  if (shot) stageShot(shot);
+  requestAnimationFrame(frame);
+})();
+
+// Hooks for the maker's own smoke test (not used by the game itself).
+window.__gobble = {
+  get state() { return state; },
+  get turkey() { return turkey; },
+  get hearts() { return hearts; },
+  get distanceM() { return distanceM; },
+  get obstacles() { return obstacles; },
+  start: startRun, jump: pressJump, duck: setDuck, update: update, render: render,
+  setDistance: function (m) { distanceM = m; worldX = m * PX_PER_M; },
+  hurt: function () { takeHit(null); }
+};
+</script>
+</body>
+</html>
+</script>
+</body>
+</html>
+</script>
+</body>
+</html>
